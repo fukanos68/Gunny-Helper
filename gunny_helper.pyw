@@ -1,22 +1,9 @@
 """Gunny Helper - Windows only, Python 3.9+, no extra packages."""
-import ctypes as C, json, math, os, sys, tkinter as tk
+import ctypes as C, json, os, sys, time, tkinter as tk
 from ctypes import wintypes as W
-from tkinter import ttk, simpledialog, messagebox
+from tkinter import ttk, messagebox
 
 CFG = os.path.join(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)), "gunny_config.json")
-
-def reach(v, deg, wa, dy):
-    """Horizontal distance when the shell comes down to height dy (gravity = 1)."""
-    a = math.radians(deg); vy = v * math.sin(a)
-    if vy * vy < 2 * dy: return None
-    t = vy + math.sqrt(vy * vy - 2 * dy)
-    return v * math.cos(a) * t + 0.5 * wa * t * t
-
-def solve(m, deg, dist, dy, wind):
-    """Power 1-100 that lands closest to dist, or None if out of range."""
-    best = min(((abs(r - dist), p / 10) for p in range(10, 1001)
-                if (r := reach(m["kv"] * p / 10, deg, m["kw"] * wind, dy)) is not None), default=None)
-    return best[1] if best and best[0] <= max(0.02 * dist, 0.1) else None
 
 if sys.platform == "win32":
     u, g, dwm = C.windll.user32, C.windll.gdi32, C.windll.dwmapi
@@ -38,14 +25,34 @@ class THUMB(C.Structure):
     _fields_ = [("flags", W.DWORD), ("dest", W.RECT), ("src", W.RECT),
                 ("opacity", C.c_ubyte), ("visible", W.BOOL), ("client", W.BOOL)]
 
-def windows(words):
+def exe_of(h):
+    pid = W.DWORD(); u.GetWindowThreadProcessId(W.HWND(h), C.byref(pid))
+    k = C.windll.kernel32; k.OpenProcess.restype = W.HANDLE
+    p = k.OpenProcess(0x1000, False, pid.value)
+    if not p: return ""
+    b = C.create_unicode_buffer(520); n = W.DWORD(520)
+    k.QueryFullProcessImageNameW(W.HANDLE(p), 0, b, C.byref(n)); k.CloseHandle(W.HANDLE(p))
+    return os.path.basename(b.value).lower()
+
+PROC = None if sys.platform != "win32" else C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+
+def windows():
+    """{top window: (title, flash input window)}; finds Flash even when embedded in the launcher."""
     found = {}
-    def cb(h, _):
-        b = C.create_unicode_buffer(200); u.GetWindowTextW(h, b, 200)
-        if u.IsWindowVisible(h) and b.value != "Gunny Helper" and any(w in b.value.lower() for w in words):
-            found[h] = b.value
+    def top(h, _):
+        if not u.IsWindowVisible(h): return True
+        hits = []
+        def child(c, _):
+            b = C.create_unicode_buffer(100); u.GetClassNameW(W.HWND(c), b, 100)
+            flash = "flash" in b.value.lower()
+            if flash or exe_of(c).startswith("flashplayer"): hits.append((flash, c))
+            return True
+        child(h, 0); u.EnumChildWindows(W.HWND(h), PROC(child), 0)
+        if hits:
+            t = C.create_unicode_buffer(200); u.GetWindowTextW(W.HWND(h), t, 200)
+            found[h] = (t.value or "Gunny", max(hits, key=lambda x: x[0])[1])
         return True
-    u.EnumWindows(C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)(cb), 0)
+    u.EnumWindows(PROC(top), 0)
     return found
 
 def client_size(h):
@@ -67,73 +74,77 @@ def key(h, vk, down):
     ext = 1 << 24 if 37 <= vk <= 40 else 0
     u.PostMessageW(h, 0x100 if down else 0x101, vk, 1 | scan << 16 | ext | (0 if down else 0xC0000000))
 
+KEYS = [32, 37, 38, 39, 40] + list(range(48, 58)) + [c for c in range(65, 91) if c != 80]
+
 class Panel(ttk.Frame):
-    def __init__(self, app, h, title):
+    def __init__(self, app, h, title, target):
         super().__init__(app.area, relief="solid", borderwidth=1)
-        self.app, self.h, self.armed, self.was_turn, self.busy = app, h, False, False, False
-        self.name = title
+        self.app, self.h, self.target, self.name = app, h, target, title
+        self.was_turn, self.busy, self.first, self.rec = False, False, True, None
         ttk.Label(self, text=title[:28]).pack(anchor="w")
         row = ttk.Frame(self); row.pack(fill="x")
-        self.map = ttk.Combobox(row, values=list(app.cfg["maps"]), state="readonly", width=10)
+        self.map = ttk.Combobox(row, values=list(app.cfg["shots"]), width=12)
         self.mode = ttk.Combobox(row, values=["Shoot", "Skip"], state="readonly", width=6)
-        self.mode.set("Skip"); self.map.pack(side="left"); self.mode.pack(side="left")
+        self.mode.set("Shoot"); self.map.pack(side="left"); self.mode.pack(side="left")
         self.on = tk.BooleanVar()
-        ttk.Checkbutton(row, text="Run", variable=self.on).pack(side="left")
-        row = ttk.Frame(self); row.pack(fill="x")
-        self.inp = {}
-        for k, label, d in (("dist", "Dist", "10"), ("dy", "Height", "0"), ("wind", "Wind", "0"), ("ang", "Angle", "50"), ("cur", "Now", "50")):
-            f = ttk.Frame(row); f.pack(side="left", expand=True)
-            ttk.Label(f, text=label).pack()
-            self.inp[k] = ttk.Entry(f, width=4); self.inp[k].insert(0, d); self.inp[k].pack()
-        ttk.Button(self, text="Arm one shot", command=self.arm).pack(fill="x")
+        ttk.Checkbutton(row, text="Run", variable=self.on, command=self.reset).pack(side="left")
+        ttk.Button(self, text="Record shot for this map", command=self.record).pack(fill="x")
         self.status = ttk.Label(self, text="Idle"); self.status.pack(anchor="w")
         self.view = tk.Frame(self, bg="black"); self.view.pack(fill="both", expand=True)
         self.thumb = W.HANDLE()
         dwm.DwmRegisterThumbnail(W.HWND(app.top()), W.HWND(h), C.byref(self.thumb))
 
-    def arm(self):
-        try:
-            m = self.app.cfg["maps"][self.map.get()]
-            v = {k: float(e.get()) for k, e in self.inp.items()}
-        except (KeyError, ValueError):
-            return self.status.config(text="Pick a map and enter numbers")
-        p = solve(m, v["ang"], v["dist"], v["dy"], v["wind"])
-        if p is None: return self.status.config(text="Out of range: change angle")
-        self.shot, self.armed = (p, v["ang"], round(v["ang"] - v["cur"])), True
-        self.status.config(text=f"Armed: {v['ang']:g}°, power {p:.1f}")
+    def reset(self):
+        self.first, self.was_turn = True, False
+
+    def record(self):
+        name = self.map.get().strip()
+        if not name: return self.status.config(text="Type a map name first")
+        self.on.set(False)
+        self.rec, self.down, self.t0 = [], set(), None
+        self.status.config(text="Recording: play one shot in the game")
+        u.SetForegroundWindow(W.HWND(self.h))
+        self.poll(name)
+
+    def poll(self, name):
+        if u.GetAncestor(u.GetForegroundWindow(), 2) == self.h:
+            for vk in KEYS:
+                held = bool(u.GetAsyncKeyState(vk) & 0x8000)
+                if held == (vk in self.down): continue
+                self.down ^= {vk}
+                now = time.monotonic(); self.t0 = self.t0 or now
+                self.rec.append([vk, held, int((now - self.t0) * 1000)])
+                if vk == 32 and not held:
+                    self.app.cfg["shots"][name] = self.rec; self.app.save()
+                    for p in self.app.panels.values(): p.map["values"] = list(self.app.cfg["shots"])
+                    return self.status.config(text=f"Saved: {name}")
+        self.after(10, self.poll, name)
 
     def tick(self):
         t = self.app.cfg.get("turn")
-        if not (self.on.get() and t) or self.busy:
-            return
+        if not t: return self.status.config(text="Press 'Set turn pixel' once")
+        if not self.on.get() or self.busy: return
         turn = pixel(self.h, t[0], t[1]) == t[2]
         if turn and not self.was_turn:
             if self.mode.get() == "Skip":
-                key(self.h, 0x50, True); key(self.h, 0x50, False); self.status.config(text="Skipped turn")
-            elif self.armed:
-                self.fire()
+                key(self.target, 0x50, True); key(self.target, 0x50, False)
+                self.status.config(text="Skipped turn")
             else:
-                self.status.config(text="YOUR TURN: enter values and Arm")
-                self.was_turn = False
-                return
+                self.fire()
         self.was_turn = turn
 
     def fire(self):
-        power, ang, steps = self.shot
-        self.armed, self.busy = False, True
-        seq = [ord(c) for c in self.app.cfg.get("items", "") if c.isalnum()]
-        seq = [c - 32 if c > 96 else c for c in seq] + [38 if steps > 0 else 40] * abs(steps)
-        def step(i=0):
-            if i < len(seq):
-                key(self.h, seq[i], True); key(self.h, seq[i], False)
-                return self.after(90, step, i + 1)
-            key(self.h, 32, True)
-            self.after(int(self.app.cfg["charge"] * power * 10), release)
-        def release():
-            key(self.h, 32, False); self.busy = False
-            self.inp["cur"].delete(0, "end"); self.inp["cur"].insert(0, f"{ang:g}")
-            self.status.config(text=f"Fired power {power:.1f}")
-        step()
+        shot = self.app.cfg["shots"].get(self.map.get())
+        if not shot: return self.status.config(text="No recorded shot for this map")
+        # the game keeps the angle between turns, so arrows are replayed only once
+        events = [e for e in shot if self.first or not 37 <= e[0] <= 40]
+        self.first, self.busy = False, True
+        base = events[0][2]
+        for vk, down, ms in events:
+            self.after(ms - base + 1, key, self.target, vk, down)
+        def done():
+            self.busy = False; self.status.config(text="Fired")
+        self.after(events[-1][2] - base + 100, done)
 
     def place(self, **kw):
         super().place(**kw); self.update_idletasks()
@@ -151,13 +162,13 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("Gunny Helper"); self.geometry("1100x720")
-        self.cfg = {"maps": {}, "turn": None, "items": "", "charge": 4.0, "titles": "gunny,flash"}
+        self.cfg = {"shots": {}, "turn": None}
         if os.path.exists(CFG):
             with open(CFG, encoding="utf-8") as f: self.cfg.update(json.load(f))
         side = ttk.Frame(self, width=190); side.pack(side="left", fill="y"); side.pack_propagate(False)
         ttk.Label(side, text="Game windows").pack()
         self.list = tk.Listbox(side); self.list.pack(fill="both", expand=True)
-        for text, cmd in (("Calibrate map", self.calibrate), ("Set turn pixel", self.set_turn), ("Settings", self.settings)):
+        for text, cmd in (("Set turn pixel", self.set_turn),):
             ttk.Button(side, text=text, command=cmd).pack(fill="x")
         self.canvas = tk.Canvas(self, highlightthickness=0); self.canvas.pack(side="left", fill="both", expand=True)
         self.area = self.canvas
@@ -181,10 +192,10 @@ class App(tk.Tk):
             p.place(x=i % 4 * w, y=i // 4 * h - self.offset, width=w - 4, height=h - 4)
 
     def loop(self):
-        found = windows([s.strip().lower() for s in self.cfg["titles"].split(",") if s.strip()])
+        found = windows()
         changed = set(found) != set(self.panels)
         for h in set(self.panels) - set(found): self.panels.pop(h).close()
-        for h in set(found) - set(self.panels): self.panels[h] = Panel(self, h, found[h])
+        for h in set(found) - set(self.panels): self.panels[h] = Panel(self, h, *found[h])
         if changed:
             self.list.delete(0, "end")
             for p in self.panels.values(): self.list.insert("end", p.name)
@@ -197,24 +208,6 @@ class App(tk.Tk):
     def save(self):
         with open(CFG, "w", encoding="utf-8") as f: json.dump(self.cfg, f, indent=1)
 
-    def ask(self, text, initial=None):
-        return simpledialog.askfloat("Calibrate", text, initialvalue=initial, parent=self)
-
-    def calibrate(self):
-        name = simpledialog.askstring("Calibrate", "Map name:", parent=self)
-        if not name: return
-        a = self.ask("Test shot with NO wind, flat ground.\nAngle:", 50)
-        p = self.ask("Power (0-100):", 50); d = self.ask("Distance it travelled:", 10)
-        if not (a and p and d) or not 0 < a < 90: return
-        kv = math.sqrt(d / math.sin(math.radians(2 * a))) / p
-        kw = 0.0
-        wind = self.ask("Second shot, same angle and power, WITH wind.\nWind (+ toward target, 0 to skip):", 0)
-        if wind:
-            d2 = self.ask("Distance it travelled:", d)
-            if d2: kw = (d2 - d) / (0.5 * (2 * kv * p * math.sin(math.radians(a))) ** 2 * wind)
-        self.cfg["maps"][name] = {"kv": kv, "kw": kw}; self.save()
-        for panel in self.panels.values(): panel.map["values"] = list(self.cfg["maps"])
-
     def set_turn(self):
         messagebox.showinfo("Turn pixel", "When it is your turn: press OK, then within 3 s hover the mouse over a spot that only looks like this on your turn.")
         def grab():
@@ -226,14 +219,6 @@ class App(tk.Tk):
             messagebox.showinfo("Turn pixel", "Saved.")
         u.WindowFromPoint.restype = W.HWND; u.WindowFromPoint.argtypes = [W.POINT]
         self.after(3000, grab)
-
-    def settings(self):
-        for k, label in (("titles", "Window title words (comma separated)"), ("items", "Item keys pressed before a shot"), ("charge", "Seconds to charge 0 to 100 power")):
-            v = simpledialog.askstring("Settings", label, initialvalue=str(self.cfg[k]), parent=self)
-            if v is None: continue
-            try: self.cfg[k] = float(v) if k == "charge" else v
-            except ValueError: pass
-        self.save()
 
 if __name__ == "__main__":
     if sys.platform != "win32": sys.exit("Windows only")
